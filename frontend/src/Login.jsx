@@ -76,7 +76,7 @@ function Login({ onLogin, loading, error }) {
           disabled={loading}
           className="login-oidc-button"
         >
-          Sign in with Keycloak (OIDC SSO)
+          Login with Keycloak
         </button>
 
         <button
