@@ -1,0 +1,23 @@
+# Keycloak local development environment (reference only).
+#
+# Docker is NOT available on this development host, so this file is provided
+# for use on any host where Docker is available. It is not used by
+# IdentityGuard directly.
+#
+# Pin a stable Keycloak version; do not use 'latest'.
+#
+# Usage (on a host with Docker):
+#   docker compose -f integrations/keycloak/docker-compose.yml up -d
+
+services:
+  keycloak:
+    image: quay.io/keycloak/keycloak:26.0.7
+    command: start-dev --http-port=8080
+    environment:
+      KC_BOOTSTRAP_ADMIN_ADMIN: admin
+      KC_BOOTSTRAP_ADMIN_ADMIN_PASSWORD: changeme-admin
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - ./realm-config:/opt/keycloak/data/import
+    restart: unless-stopped

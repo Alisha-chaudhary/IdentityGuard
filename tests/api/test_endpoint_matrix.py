@@ -17,7 +17,26 @@ from app.db.models import Permission, Resource, Role, RolePermission, User, User
 from tests.api.conftest import SEED_PASSWORD  # noqa: F401  (fixtures imported via conftest)
 
 # Routes that are intentionally reachable without a platform permission.
-PUBLIC = {("GET", "/health"), ("GET", "/vault/health"), ("GET", "/ldap/health"), ("POST", "/auth/login")}
+PUBLIC = {
+    ("GET", "/health"),
+    ("GET", "/vault/health"),
+    ("GET", "/ldap/health"),
+    ("POST", "/auth/login"),
+    ("GET", "/auth/oidc/login"),
+    ("GET", "/auth/oidc/callback"),
+    ("GET", "/auth/oidc/logout"),
+    # OAuth 2.0 resource-server endpoint: guarded by OAuth scope + custom
+    # RBAC (has_permission), not require_permission. Covered by
+    # tests/unit/test_oauth2.py.
+    ("GET", "/api/v1/access-requests"),
+    # SAML federation endpoints: SP metadata / login / ACS / logout. Not
+    # guarded by require_permission (SAML has its own validation). Covered
+    # by tests/unit/test_saml.py.
+    ("GET", "/auth/saml/metadata"),
+    ("GET", "/auth/saml/login"),
+    ("POST", "/auth/saml/acs"),
+    ("GET", "/auth/saml/logout"),
+}
 # Authenticated-only (any valid token), no permission.
 AUTHENTICATED_ONLY = {
     ("GET", "/auth/me"),
@@ -44,6 +63,9 @@ ROUTER_MODULES = [
     "app.auth.routes", "app.api.users", "app.api.roles", "app.api.audit",
     "app.api.jml", "app.api.access_requests", "app.api.access_reviews",
     "app.api.pam", "app.api.reports", "app.api.vault", "app.api.ldap",
+    "app.oidc.routes",
+    "app.oauth2.routes",
+    "app.saml.routes",
 ]
 
 

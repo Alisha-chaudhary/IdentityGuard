@@ -2,6 +2,20 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import "./App.css";
 import Login from "./Login.jsx";
 import { apiRequest, fetchReport } from "./api.js";
+import formatDateTime from "./utils/formatDateTime.js";
+import getAuditStatus from "./utils/getAuditStatus.js";
+import getAuditTimestamp from "./utils/getAuditTimestamp.js";
+import getReviewCompletion from "./utils/getReviewCompletion.js";
+import getErrorMessage from "./utils/getErrorMessage.js";
+import reportTableColumns from "./utils/reportTableColumns.js";
+import reportTableCells from "./utils/reportTableCells.js";
+import StatusPill from "./components/common/StatusPill.jsx";
+import PrimaryButton from "./components/common/PrimaryButton.jsx";
+import SubtleButton from "./components/common/SubtleButton.jsx";
+import EmptyState from "./components/common/EmptyState.jsx";
+import Panel from "./components/common/Panel.jsx";
+import ActivityRow from "./components/common/ActivityRow.jsx";
+import SearchBox from "./components/common/SearchBox.jsx";
 
 const TOKEN_KEY = "identityguard.accessToken";
 const REPORT_PERMISSION = "IdentityGuard:reports.read";
@@ -96,127 +110,9 @@ const reportCategories = [
   },
 ];
 
-function getErrorMessage(error, fallback) {
-  return error instanceof Error && error.message
-    ? error.message
-    : fallback;
-}
-
-function formatDateTime(value) {
-  if (!value) return "—";
-
-  const date = new Date(value);
-
-  return Number.isNaN(date.getTime())
-    ? "—"
-    : date.toLocaleString();
-}
-
-function getAuditStatus(item) {
-  const result = String(item?.result ?? "").toUpperCase();
-
-  if (result.includes("DENIED") || result.includes("FAIL")) {
-    return "Denied";
-  }
-
-  if (result === "SUCCESS") {
-    return "Success";
-  }
-
-  return item?.result || "Recorded";
-}
-
-function getAuditTimestamp(item) {
-  return (
-    item?.created_at ??
-    item?.occurred_at ??
-    item?.timestamp ??
-    item?.event_time ??
-    item?.createdAt ??
-    null
-  );
-}
-
-function getReviewCompletion(report) {
-  const items = report?.total_review_items ?? 0;
-  const pending = report?.pending_decisions ?? 0;
-
-  if (!items) return null;
-
-  return Math.round(((items - pending) / items) * 100);
-}
-
 function reasonInputFilled(requestId) {
   const input = document.getElementById(`pam-reason-${requestId}`);
   return Boolean(input && String(input.value ?? "").trim());
-}
-
-function reportTableColumns(reportKey) {
-  const columnsByReport = {
-    identities: ["IDENTITY", "DEPARTMENT", "STATUS", "ROLES"],
-    requests: ["ROLE", "REQUESTER", "TARGET", "STATUS", "REQUESTED"],
-    reviews: ["CYCLE", "STATUS", "ITEMS", "PENDING", "COMPLETION"],
-    assignments: ["USER", "ROLE", "DEPARTMENT", "STATUS", "PRIVILEGED"],
-    pam: ["REQUESTER", "ACCOUNT", "SAFE", "REQUEST STATUS", "CHECKOUT STATUS"],
-    audit: ["ACTOR", "TYPE", "ACTION", "RESULT", "TIME"],
-    sod: ["USER", "DEPARTMENT", "CONFLICTING ROLES", "DESCRIPTION"],
-  };
-  return columnsByReport[reportKey] || [];
-}
-
-function reportTableCells(reportKey, item) {
-  const cellsByReport = {
-    identities: () => [
-      item.full_name || item.username,
-      item.department || "—",
-      item.status || "—",
-      String(item.role_assignment_count ?? 0),
-    ],
-    requests: () => [
-      item.role_name || "Role request",
-      item.requester_username || "—",
-      item.target_username || "—",
-      item.status || "—",
-      formatDateTime(item.requested_at),
-    ],
-    reviews: () => [
-      item.name || "Access review",
-      item.status || "—",
-      String(item.total_count ?? 0),
-      String(item.pending_count ?? 0),
-      item.completion_percentage != null
-        ? `${Math.round(item.completion_percentage)}%`
-        : "—",
-    ],
-    assignments: () => [
-      item.username || "—",
-      item.role_name || "—",
-      item.department || "—",
-      item.assignment_status || "—",
-      item.is_privileged ? "Yes" : "No",
-    ],
-    pam: () => [
-      item.requester_username || "—",
-      `${item.account_name} · ${item.system_name}`,
-      item.safe_name || "—",
-      item.request_status || "—",
-      item.checkout_status || "—",
-    ],
-    audit: () => [
-      item.actor || "—",
-      item.event_type || "—",
-      item.action || "—",
-      getAuditStatus(item),
-      formatDateTime(item.timestamp),
-    ],
-    sod: () => [
-      item.username || "—",
-      item.department || "—",
-      (item.conflicting_roles ?? []).join(", ") || "—",
-      item.description || "—",
-    ],
-  };
-  return (cellsByReport[reportKey] || (() => ["—"]))();
 }
 
 async function accessReviewRequest(path, token, options = {}) {
@@ -1146,6 +1042,32 @@ function App() {
     };
   }, []);
 
+  // Handle OIDC callback token delivered in the URL fragment by the
+  // /auth/oidc/callback redirect. Stores the JWT in localStorage and reloads
+  // so restoreSession() picks it up and establishes the session.
+  useEffect(() => {
+    const hash = window.location.hash;
+    if (!hash) return;
+
+    const params = new URLSearchParams(
+      hash.startsWith("#") ? hash.substring(1) : hash
+    );
+    const token = params.get("oidc_token");
+    const error = params.get("oidc_error");
+
+    if (error) {
+      setAuthError("SSO sign-in failed: " + decodeURIComponent(error));
+      window.location.hash = "";
+      return;
+    }
+
+    if (token) {
+      localStorage.setItem(TOKEN_KEY, token);
+      window.location.hash = "";
+      window.location.reload();
+    }
+  }, []);
+
   useEffect(() => {
     if (!token || !currentUser || activePage !== "overview") {
       return;
@@ -1412,30 +1334,13 @@ function App() {
           </div>
 
           <div className="topbar-actions">
-            <label className="search-box">
-              <span>⌕</span>
-              <input
-                aria-label={searchPlaceholders[activePage] || "Search"}
-                placeholder={
-                  searchPlaceholders[activePage] || "Search..."
-                }
-                value={search}
-                onChange={(event) => setSearch(event.target.value)}
-              />
-
-              {search && (
-                <button
-                  type="button"
-                  className="search-clear"
-                  aria-label="Clear search"
-                  onClick={() => setSearch("")}
-                >
-                  ×
-                </button>
-              )}
-
-              {!search && <kbd>/</kbd>}
-            </label>
+            <SearchBox
+              ariaLabel={searchPlaceholders[activePage] || "Search"}
+              placeholder={searchPlaceholders[activePage] || "Search..."}
+              value={search}
+              onChange={(event) => setSearch(event.target.value)}
+              onClear={() => setSearch("")}
+            />
 
             <button
               type="button"
@@ -1522,13 +1427,11 @@ function App() {
             </div>
 
             {!isProfilePage && (
-              <button
-                type="button"
-                className="primary-button"
+              <PrimaryButton
                 onClick={() => navigateTo("access")}
               >
                 <span>＋</span> New access request
-              </button>
+              </PrimaryButton>
             )}
           </section>
 
@@ -1547,9 +1450,9 @@ function App() {
               ) : (
                 <>
                   {dashboardError && (
-                    <p className="empty-state" role="status">
+                    <EmptyState role="status">
                       {dashboardError}
-                    </p>
+                    </EmptyState>
                   )}
 
                   <section
@@ -1629,13 +1532,11 @@ function App() {
                           </p>
                         </div>
 
-                        <button
-                          type="button"
-                          className="subtle-button"
+                        <SubtleButton
                           onClick={() => navigateTo("audit")}
                         >
                           View audit trail <span>↗</span>
-                        </button>
+                        </SubtleButton>
                       </div>
 
                       <div className="activity-table">
@@ -1646,9 +1547,9 @@ function App() {
                         </div>
 
                         {dashboardLoading && (
-                          <p className="empty-state" role="status">
+                          <EmptyState role="status">
                             Loading audit events...
-                          </p>
+                          </EmptyState>
                         )}
 
                         {!dashboardLoading &&
@@ -1666,8 +1567,7 @@ function App() {
                             const timestamp = getAuditTimestamp(item);
 
                             return (
-                              <div
-                                className="activity-row"
+                              <ActivityRow
                                 key={
                                   item.id ??
                                   item.event_id ??
@@ -1706,15 +1606,15 @@ function App() {
                                 <time>
                                   {formatDateTime(timestamp)}
                                 </time>
-                              </div>
+                              </ActivityRow>
                             );
                           })}
 
                         {!dashboardLoading &&
                           filteredActivity.length === 0 && (
-                            <p className="empty-state" role="status">
+                            <EmptyState role="status">
                               {activityEmptyMessage}
-                            </p>
+                            </EmptyState>
                           )}
                       </div>
                     </article>
@@ -1851,13 +1751,11 @@ function App() {
                 </div>
               </div>
 
-              <button
-                type="button"
-                className="primary-button"
+              <PrimaryButton
                 onClick={() => navigateTo("overview")}
               >
                 Back to overview
-              </button>
+              </PrimaryButton>
             </section>
           ) : activePage === "settings" ? (
             <section className="panel placeholder-panel profile-details-panel">
@@ -1884,13 +1782,11 @@ function App() {
                 </div>
               </div>
 
-              <button
-                type="button"
-                className="primary-button"
+              <PrimaryButton
                 onClick={() => navigateTo("overview")}
               >
                 Back to overview
-              </button>
+              </PrimaryButton>
             </section>
 
           ) : activePage === "reviews" ? (
@@ -1903,7 +1799,7 @@ function App() {
                 <span className="development-tag">{reviewCycles.length} CYCLE{reviewCycles.length === 1 ? "" : "S"}</span>
               </div>
 
-              {reviewError && <p className="empty-state" role="alert">{reviewError}</p>}
+              {reviewError && <EmptyState role="alert">{reviewError}</EmptyState>}
               {reviewSuccess && <p className="review-success" role="status">{reviewSuccess}</p>}
 
               {canCreateReviews && (
@@ -1918,17 +1814,17 @@ function App() {
                       placeholder="e.g. Quarterly Access Review"
                       disabled={creatingReview}
                     />
-                    <button className="primary-button" type="submit" disabled={creatingReview || !newReviewName.trim()}>
+                    <PrimaryButton type="submit" disabled={creatingReview || !newReviewName.trim()}>
                       {creatingReview ? "Creating..." : "＋ Create cycle"}
-                    </button>
+                    </PrimaryButton>
                   </div>
                 </form>
               )}
 
               {!canViewReviews ? (
-                <div className="empty-state">Ask an administrator for access-review viewing permission.</div>
+                <EmptyState>Ask an administrator for access-review viewing permission.</EmptyState>
               ) : reviewLoading && reviewCycles.length === 0 ? (
-                <p className="empty-state" role="status">Loading review cycles...</p>
+                <EmptyState role="status">Loading review cycles...</EmptyState>
               ) : (
                 <>
                   <div className="review-cycle-list">
@@ -1950,9 +1846,9 @@ function App() {
                         </option>
                       ))}
                     </select>
-                    <button type="button" className="subtle-button" onClick={() => void loadReviews(selectedReviewId)} disabled={reviewLoading}>
+                    <SubtleButton onClick={() => void loadReviews(selectedReviewId)} disabled={reviewLoading}>
                       {reviewLoading ? "Refreshing..." : "Refresh"}
-                    </button>
+                    </SubtleButton>
                   </div>
 
                   {selectedReview ? (
@@ -1974,7 +1870,10 @@ function App() {
                           const draft = decisionDrafts[item.id] ?? { decision: "RETAIN", reason: "" };
                           const pending = item.decision === "PENDING";
                           return (
-                            <div className="activity-row review-item-row" key={item.id}>
+                            <ActivityRow
+                              className="review-item-row"
+                              key={item.id}
+                            >
                               <div className="activity-description">
                                 <strong>Review item #{item.id}</strong>
                                 <span>User ID {item.user_id} · Role ID {item.role_id}</span>
@@ -2009,40 +1908,40 @@ function App() {
                                       rows={2}
                                       disabled={reviewActionLoading}
                                     />
-                                    <button type="button" className="subtle-button" onClick={() => void handleReviewDecision(item)} disabled={reviewActionLoading || !draft.reason.trim()}>
+                                    <SubtleButton onClick={() => void handleReviewDecision(item)} disabled={reviewActionLoading || !draft.reason.trim()}>
                                       Record decision
-                                    </button>
+                                    </SubtleButton>
                                   </div>
                                 )}
                               </div>
                               <time>{formatDateTime(item.decided_at)}</time>
-                            </div>
+                            </ActivityRow>
                           );
                         })}
                         {(selectedReview.items ?? []).filter((item) => [
                           item.id, item.user_id, item.role_id, item.decision, item.decision_reason,
                         ].some((value) => String(value ?? "").toLowerCase().includes(normalizedSearch))).length === 0 && (
-                          <p className="empty-state" role="status">
+                          <EmptyState role="status">
                             {normalizedSearch ? "No review items match your search." : "This review cycle has no assignment items."}
-                          </p>
+                          </EmptyState>
                         )}
                       </div>
 
                       {selectedReview.status === "OPEN" && canCompleteReviews && (
                         <div className="review-complete-row">
                           <p>Completing the cycle applies recorded revocation decisions. All items must have a decision first.</p>
-                          <button type="button" className="primary-button" onClick={() => void handleCompleteReview()} disabled={reviewActionLoading || (selectedReview.items ?? []).some((item) => item.decision === "PENDING")}>
+                          <PrimaryButton onClick={() => void handleCompleteReview()} disabled={reviewActionLoading || (selectedReview.items ?? []).some((item) => item.decision === "PENDING")}>
                             {reviewActionLoading ? "Processing..." : "Complete review cycle"}
-                          </button>
+                          </PrimaryButton>
                         </div>
                       )}
                     </>
                   ) : (
-                    <div className="empty-state">
+                    <EmptyState>
                       {reviewCycles.length === 0
                         ? "No review cycles exist yet. Create one to snapshot current active role assignments."
                         : "Select a review cycle to inspect its assignment snapshot."}
-                    </div>
+                    </EmptyState>
                   )}
                 </>
               )}
@@ -2060,15 +1959,15 @@ function App() {
               </div>
 
               {sectionError && (
-                <p className="empty-state" role="alert">
+                <EmptyState role="alert">
                   {sectionError}
-                </p>
+                </EmptyState>
               )}
 
               {sectionLoading ? (
-                <p className="empty-state" role="status">
+                <EmptyState role="status">
                   Loading identities...
-                </p>
+                </EmptyState>
               ) : (
                 <>
                   <div className="search-status">
@@ -2106,7 +2005,7 @@ function App() {
                           .includes(normalizedSearch)
                       )
                       .map((item) => (
-                        <div className="activity-row" key={item.user_id}>
+                        <ActivityRow key={item.user_id}>
                           <div className="activity-description">
                             <strong>{item.full_name || item.username}</strong>
                             <span>{item.username}</span>
@@ -2124,7 +2023,7 @@ function App() {
                           >
                             {item.status || "Unknown"}
                           </span>
-                        </div>
+                        </ActivityRow>
                       ))}
 
                     {!sectionError &&
@@ -2141,11 +2040,11 @@ function App() {
                           .toLowerCase()
                           .includes(normalizedSearch)
                       ).length === 0 && (
-                        <p className="empty-state" role="status">
+                        <EmptyState role="status">
                           {normalizedSearch
                             ? "No identities match your search."
                             : "No identity records are available."}
-                        </p>
+                        </EmptyState>
                       )}
                   </div>
                 </>
@@ -2164,15 +2063,15 @@ function App() {
               </div>
 
               {sectionError && (
-                <p className="empty-state" role="alert">
+                <EmptyState role="alert">
                   {sectionError}
-                </p>
+                </EmptyState>
               )}
 
               {sectionLoading ? (
-                <p className="empty-state" role="status">
+                <EmptyState role="status">
                   Loading access requests...
-                </p>
+                </EmptyState>
               ) : (
                 <>
                   <div className="search-status">
@@ -2210,10 +2109,7 @@ function App() {
                           .includes(normalizedSearch)
                       )
                       .map((item) => (
-                        <div
-                          className="activity-row"
-                          key={item.request_id}
-                        >
+                        <ActivityRow key={item.request_id}>
                           <div className="activity-description">
                             <strong>{item.role_name || "Role request"}</strong>
                             <span>
@@ -2235,7 +2131,7 @@ function App() {
                           </span>
 
                           <time>{formatDateTime(item.requested_at)}</time>
-                        </div>
+                        </ActivityRow>
                       ))}
 
                     {!sectionError &&
@@ -2252,11 +2148,11 @@ function App() {
                           .toLowerCase()
                           .includes(normalizedSearch)
                       ).length === 0 && (
-                        <p className="empty-state" role="status">
+                        <EmptyState role="status">
                           {normalizedSearch
                             ? "No access requests match your search."
                             : "No access requests are available."}
-                        </p>
+                        </EmptyState>
                       )}
                   </div>
                 </>
@@ -2275,13 +2171,13 @@ function App() {
               </div>
 
               {!canReadRoles ? (
-                <p className="empty-state" role="alert">
+                <EmptyState role="alert">
                   Your account does not have permission to view roles.
-                </p>
+                </EmptyState>
               ) : rolesError ? (
-                <p className="empty-state" role="alert">{rolesError}</p>
+                <EmptyState role="alert">{rolesError}</EmptyState>
               ) : rolesLoading && roles.length === 0 ? (
-                <p className="empty-state" role="status">Loading roles...</p>
+                <EmptyState role="status">Loading roles...</EmptyState>
               ) : (
                 <>
                   <div className="search-status">
@@ -2316,10 +2212,7 @@ function App() {
                           .includes(normalizedSearch)
                       )
                       .map((role) => (
-                        <div
-                          className="activity-row"
-                          key={`role-${role.id}`}
-                        >
+                        <ActivityRow key={`role-${role.id}`}>
                           <div className="activity-description">
                             <strong>{role.name}</strong>
                             <span>{role.description || "—"}</span>
@@ -2333,7 +2226,7 @@ function App() {
                           <span>
                             {(role.permissions ?? []).join(", ") || "—"}
                           </span>
-                        </div>
+                        </ActivityRow>
                       ))}
 
                     {!rolesError &&
@@ -2349,32 +2242,28 @@ function App() {
                             .toLowerCase()
                             .includes(normalizedSearch)
                         ).length === 0 && (
-                          <p className="empty-state" role="status">
+                          <EmptyState role="status">
                             {normalizedSearch
                               ? "No roles match your search."
                               : "No role records are available."}
-                          </p>
+                          </EmptyState>
                         )}
                   </div>
 
-                  <button
-                    type="button"
-                    className="subtle-button"
+                  <SubtleButton
                     onClick={() => void loadRoles()}
                     disabled={rolesLoading}
                   >
                     {rolesLoading ? "Refreshing..." : "Refresh"}
-                  </button>
+                  </SubtleButton>
                 </>
               )}
 
-              <button
-                type="button"
-                className="primary-button"
+              <PrimaryButton
                 onClick={() => navigateTo("overview")}
               >
                 Back to overview
-              </button>
+              </PrimaryButton>
             </section>
           ) : activePage === "pam" ? (
             <section className="panel">
@@ -2392,20 +2281,20 @@ function App() {
                 </span>
               </div>
 
-              {pamError && <p className="empty-state" role="alert">{pamError}</p>}
+              {pamError && <EmptyState role="alert">{pamError}</EmptyState>}
               {pamSuccess && (
                 <p className="review-success" role="status">{pamSuccess}</p>
               )}
 
               {!canRequestPam ? (
-                <p className="empty-state" role="alert">
+                <EmptyState role="alert">
                   Your account does not have permission to use privileged
                   access.
-                </p>
+                </EmptyState>
               ) : pamLoading && pamSafes.length === 0 && pamRequests.length === 0 && pamCheckouts.length === 0 ? (
-                <p className="empty-state" role="status">
+                <EmptyState role="status">
                   Loading privileged access data...
-                </p>
+                </EmptyState>
               ) : (
                 <>
                   {canRequestPam && (
@@ -2449,8 +2338,7 @@ function App() {
                           placeholder="Duration (minutes)"
                           disabled={pamLoading}
                         />
-                        <button
-                          className="primary-button"
+                        <PrimaryButton
                           type="submit"
                           disabled={
                             pamLoading ||
@@ -2458,7 +2346,7 @@ function App() {
                           }
                         >
                           {pamLoading ? "Requesting..." : "Request access"}
-                        </button>
+                        </PrimaryButton>
                       </div>
                     </form>
                   )}
@@ -2471,10 +2359,7 @@ function App() {
                       </div>
                       {pamSafes.flatMap((safe) =>
                         safe.accounts.map((account) => (
-                          <div
-                            className="activity-row"
-                            key={`pam-account-${account.id}`}
-                          >
+                          <ActivityRow key={`pam-account-${account.id}`}>
                             <div className="activity-description">
                               <strong>{safe.name}</strong>
                               <span>{account.name}</span>
@@ -2487,13 +2372,13 @@ function App() {
                             >
                               {account.status}
                             </span>
-                          </div>
+                          </ActivityRow>
                         ))
                       )}
                       {pamSafes.length === 0 && (
-                        <p className="empty-state" role="status">
+                        <EmptyState role="status">
                           No PAM safes are available.
-                        </p>
+                        </EmptyState>
                       )}
                     </div>
                   </div>
@@ -2522,10 +2407,7 @@ function App() {
                         .map((request) => {
                           const decided = request.status !== "REQUESTED";
                           return (
-                            <div
-                              className="activity-row"
-                              key={`pam-request-${request.id}`}
-                            >
+                            <ActivityRow key={`pam-request-${request.id}`}>
                               <div className="activity-description">
                                 <strong>Request #{request.id}</strong>
                                 <span>
@@ -2562,9 +2444,7 @@ function App() {
                                       maxLength={500}
                                       disabled={pamLoading || decided}
                                     />
-                                    <button
-                                      type="button"
-                                      className="subtle-button"
+                                    <SubtleButton
                                       onClick={() => void handleDecidePamRequest(request.id)}
                                       disabled={
                                         pamLoading ||
@@ -2573,31 +2453,29 @@ function App() {
                                       }
                                     >
                                       {pamLoading ? "Processing..." : "Record decision"}
-                                    </button>
+                                    </SubtleButton>
                                   </>
                                 )}
                                 {decided && request.status === "APPROVED" && !request.checkout_id && canCheckoutPam && (
-                                  <button
-                                    type="button"
-                                    className="subtle-button"
+                                  <SubtleButton
                                     onClick={() => void handleCheckoutPam(request.id)}
                                     disabled={pamLoading}
                                   >
                                     {pamLoading ? "Checking out..." : "Checkout"}
-                                  </button>
+                                  </SubtleButton>
                                 )}
                                 {!decided && (
                                   <span className="status-pill">pending</span>
                                 )}
                               </div>
                               <time>{formatDateTime(request.requested_at)}</time>
-                            </div>
+                            </ActivityRow>
                           );
                         })}
                       {pamRequests.length === 0 && (
-                        <p className="empty-state" role="status">
+                        <EmptyState role="status">
                           No privileged access requests.
-                        </p>
+                        </EmptyState>
                       )}
                     </div>
                   </div>
@@ -2624,10 +2502,7 @@ function App() {
                             .includes(normalizedSearch)
                         )
                         .map((checkout) => (
-                          <div
-                            className="activity-row"
-                            key={`pam-checkout-${checkout.id}`}
-                          >
+                          <ActivityRow key={`pam-checkout-${checkout.id}`}>
                             <div className="activity-description">
                               <strong>Checkout #{checkout.id}</strong>
                               <span>
@@ -2644,58 +2519,50 @@ function App() {
                             </span>
                             <div>
                               {checkout.status === "ACTIVE" && canCheckoutPam && (
-                                <button
-                                  type="button"
-                                  className="subtle-button"
+                                <SubtleButton
                                   onClick={() => void handleEndPamCheckout(checkout.id)}
                                   disabled={pamLoading}
                                 >
                                   {pamLoading ? "Ending..." : "End checkout"}
-                                </button>
+                                </SubtleButton>
                               )}
                               {checkout.status === "ACTIVE" && canRevokePam && (
-                                <button
-                                  type="button"
-                                  className="subtle-button"
+                                <SubtleButton
                                   onClick={() => void handleRevokePamCheckout(checkout.id)}
                                   disabled={pamLoading}
                                 >
                                   {pamLoading ? "Revoking..." : "Revoke checkout"}
-                                </button>
+                                </SubtleButton>
                               )}
                               {(checkout.status === "EXPIRED" || checkout.status === "REVOKED" || checkout.status === "ENDED") && (
                                 <span className="status-pill">completed</span>
                               )}
                             </div>
                             <time>{formatDateTime(checkout.checked_out_at)}</time>
-                          </div>
+                          </ActivityRow>
                         ))}
                       {pamCheckouts.length === 0 && (
-                        <p className="empty-state" role="status">
+                        <EmptyState role="status">
                           No privileged access checkouts.
-                        </p>
+                        </EmptyState>
                       )}
                     </div>
                   </div>
 
-                  <button
-                    type="button"
-                    className="subtle-button"
+                  <SubtleButton
                     onClick={() => void loadPamData()}
                     disabled={pamLoading}
                   >
                     {pamLoading ? "Refreshing..." : "Refresh"}
-                  </button>
+                  </SubtleButton>
                 </>
               )}
 
-              <button
-                type="button"
-                className="primary-button"
+              <PrimaryButton
                 onClick={() => navigateTo("overview")}
               >
                 Back to overview
-              </button>
+              </PrimaryButton>
             </section>
           ) : activePage === "audit" ? (
             <section className="panel">
@@ -2709,13 +2576,13 @@ function App() {
                 </span>
               </div>
 
-              {auditError && <p className="empty-state" role="alert">{auditError}</p>}
+              {auditError && <EmptyState role="alert">{auditError}</EmptyState>}
               {!canReadReports ? (
-                <p className="empty-state" role="alert">
+                <EmptyState role="alert">
                   Your account does not have permission to view audit events.
-                </p>
+                </EmptyState>
               ) : auditLoading && (!auditTrail || auditTrail.items.length === 0) ? (
-                <p className="empty-state" role="status">Loading audit events...</p>
+                <EmptyState role="status">Loading audit events...</EmptyState>
               ) : (
                 <>
                   <div className="panel-header">
@@ -2794,24 +2661,20 @@ function App() {
                       }
                       placeholder="Correlation ID"
                     />
-                    <button
-                      type="button"
-                      className="subtle-button"
+                    <SubtleButton
                       onClick={() => void loadAuditTrail()}
                       disabled={auditLoading}
                     >
                       {auditLoading ? "Searching..." : "Search"}
-                    </button>
-                    <button
-                      type="button"
-                      className="subtle-button"
+                    </SubtleButton>
+                    <SubtleButton
                       onClick={() => {
                         setAuditFilter({ event_type: "", actor: "", target: "", correlation_id: "" });
                         void loadAuditTrail();
                       }}
                     >
                       Clear filters
-                    </button>
+                    </SubtleButton>
                   </div>
 
                   <div className="activity-table">
@@ -2819,16 +2682,13 @@ function App() {
                       <span>EVENT</span><span>ACTOR</span><span>TYPE</span><span>ACTION</span><span>RESULT</span><span>TIME</span>
                     </div>
                     {auditLoading && (
-                      <p className="empty-state" role="status">
+                      <EmptyState role="status">
                         Loading audit events...
-                      </p>
+                      </EmptyState>
                     )}
                     {!auditLoading &&
                       (auditTrail?.items ?? []).map((event) => (
-                        <div
-                          className="activity-row"
-                          key={`audit-${event.event_id ?? event.id}`}
-                        >
+                        <ActivityRow key={`audit-${event.event_id ?? event.id}`}>
                           <div className="activity-description">
                             <strong>{event.actor}</strong>
                             <span>{event.action || event.event_type}</span>
@@ -2842,15 +2702,15 @@ function App() {
                             {getAuditStatus(event)}
                           </span>
                           <time>{formatDateTime(event.timestamp)}</time>
-                        </div>
+                        </ActivityRow>
                       ))}
                     {!auditLoading &&
                       (auditTrail?.items ?? []).length === 0 && (
-                        <p className="empty-state" role="status">
+                        <EmptyState role="status">
                           {normalizedSearch || Object.values(auditFilter).some(Boolean)
                             ? "No audit events match your filters."
                             : "No audit events have been recorded yet."}
-                        </p>
+                        </EmptyState>
                       )}
                   </div>
 
@@ -2864,24 +2724,20 @@ function App() {
                     </span>
                   </div>
 
-                  <button
-                    type="button"
-                    className="subtle-button"
+                  <SubtleButton
                     onClick={() => void loadAuditTrail()}
                     disabled={auditLoading}
                   >
                     {auditLoading ? "Refreshing..." : "Refresh"}
-                  </button>
+                  </SubtleButton>
                 </>
               )}
 
-              <button
-                type="button"
-                className="primary-button"
+              <PrimaryButton
                 onClick={() => navigateTo("overview")}
               >
                 Back to overview
-              </button>
+              </PrimaryButton>
             </section>
           ) : activePage === "reports" ? (
             <section className="panel">
@@ -2894,9 +2750,9 @@ function App() {
               </div>
 
               {!canReadReports ? (
-                <p className="empty-state" role="alert">
+                <EmptyState role="alert">
                   Your account does not have permission to view reports.
-                </p>
+                </EmptyState>
               ) : (
                 <>
                   <div className="search-status">
@@ -2908,13 +2764,11 @@ function App() {
                       value={search}
                       onChange={(event) => setSearch(event.target.value)}
                     />
-                    <button
-                      type="button"
-                      className="subtle-button"
+                    <SubtleButton
                       onClick={() => setSearch("")}
                     >
                       Clear search
-                    </button>
+                    </SubtleButton>
                   </div>
 
                   <div className="content-grid">
@@ -2946,15 +2800,15 @@ function App() {
                             </div>
 
                             {error && (
-                              <p className="empty-state" role="alert">
+                              <EmptyState role="alert">
                                 {error}
-                              </p>
+                              </EmptyState>
                             )}
 
                             {loading ? (
-                              <p className="empty-state" role="status">
+                              <EmptyState role="status">
                                 Loading {report.label}...
-                              </p>
+                              </EmptyState>
                             ) : data ? (
                               <div>
                                 {data.total_count != null && (
@@ -2994,43 +2848,39 @@ function App() {
                                         </div>
                                       ))}
                                     {data.items.length > 12 && (
-                                      <p className="empty-state" role="status">
+                                      <EmptyState role="status">
                                         Showing 12 of {data.items.length} items.
-                                      </p>
+                                      </EmptyState>
                                     )}
                                   </div>
                                 ) : (
-                                  <p className="empty-state" role="status">
+                                  <EmptyState role="status">
                                     No {report.label.toLowerCase()} data available.
-                                  </p>
+                                  </EmptyState>
                                 )}
                               </div>
                             ) : (
-                              <p className="empty-state" role="status">
+                              <EmptyState role="status">
                                 Select a report to load its data.
-                              </p>
+                              </EmptyState>
                             )}
 
-                            <button
-                              type="button"
-                              className="subtle-button"
+                            <SubtleButton
                               onClick={() => void loadReport(report.key)}
                               disabled={loading}
                             >
                               {loading ? "Loading..." : "Refresh"}
-                            </button>
+                            </SubtleButton>
                           </article>
                         );
                       })}
                   </div>
 
-                  <button
-                    type="button"
-                    className="primary-button"
+                  <PrimaryButton
                     onClick={() => navigateTo("overview")}
                   >
                     Back to overview
-                  </button>
+                  </PrimaryButton>
                 </>
               )}
             </section>
@@ -3044,13 +2894,11 @@ function App() {
                   "This section is ready for integration with the IdentityGuard API."}
               </p>
 
-              <button
-                type="button"
-                className="primary-button"
+              <PrimaryButton
                 onClick={() => navigateTo("overview")}
               >
                 Back to overview
-              </button>
+              </PrimaryButton>
             </section>
                     )}
         </div>

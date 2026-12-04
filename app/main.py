@@ -17,6 +17,9 @@ from app.api.users import router as users_router
 from app.api.vault import router as vault_router
 from app.auth.routes import router as auth_router
 from app.config import CORS_ORIGINS
+from app.oidc.routes import router as oidc_router
+from app.oauth2.routes import router as oauth2_router
+from app.saml.routes import router as saml_router
 from app.db.init_db import init_db
 from app.db.session import SessionLocal
 from app.pam.service import expire_due_checkouts
@@ -95,6 +98,9 @@ app.add_middleware(
 )
 
 app.include_router(auth_router)
+app.include_router(oidc_router)
+app.include_router(oauth2_router)
+app.include_router(saml_router)
 app.include_router(users_router)
 app.include_router(roles_router)
 app.include_router(audit_router)
