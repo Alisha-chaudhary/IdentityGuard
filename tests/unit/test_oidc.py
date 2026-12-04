@@ -231,7 +231,7 @@ def test_map_or_reject_finds_existing_external_identity(db):
     user = _make_platform_user(db)
     ext = ExternalIdentity(
         provider="keycloak-oidc",
-        issuer="https://idp.example/realms/identityguard-lab",
+        issuer="https://idp.example/realms/r",
         external_id="1234567890",
         local_user_id=user.id,
     )
@@ -274,6 +274,7 @@ def test_map_or_reject_rejects_disabled_user(db):
 
     ext = ExternalIdentity(
         provider="keycloak-oidc",
+        issuer="https://idp.example/realms/r",
         external_id="sub-1",
         local_user_id=user.id,
     )
@@ -332,6 +333,385 @@ def test_link_external_identity_rejects_duplicate(db):
             db, local_user=user, provider="keycloak-oidc",
             external_id="shared-sub", issuer="https://idp.example/realms/r",
         )
+
+
+# ---------------------------------------------------------------------------
+# Client: URL encoding
+# ---------------------------------------------------------------------------
+
+
+def test_build_authorization_request_url_encodes_special_characters():
+    """Query parameters containing special characters must be URL-encoded."""
+    with patch.object(OIDCClient, "authorization_endpoint", return_value="https://idp.example/auth"):
+        client = OIDCClient.__new__(OIDCClient)
+        client.client_id = "my-client"
+        client.redirect_uri = "https://app.example/oidc/callback?extra=1"
+        client.scopes = ["openid profile email"]
+
+        url, _, _, _, _ = client.build_authorization_request()
+
+        # redirect_uri contains : / ? & = which must be encoded
+        assert "redirect_uri=" in url
+        # The value should be percent-encoded (spaces -> %20, : -> %3A, etc.)
+        assert "%3A" in url or "%2F" in url or "%3F" in url or "%26" in url or "%3D" in url
+
+
+def test_build_authorization_request_scopes_are_space_separated():
+    """Scope parameter must contain space-separated values (urlencode uses + for spaces)."""
+    with patch.object(OIDCClient, "authorization_endpoint", return_value="https://idp.example/auth"):
+        client = OIDCClient.__new__(OIDCClient)
+        client.client_id = "my-client"
+        client.redirect_uri = "https://app.example/oidc/callback"
+        client.scopes = ["openid", "profile", "email"]
+
+        url, _, _, _, _ = client.build_authorization_request()
+
+        assert "scope=openid+profile+email" in url
+
+
+# ---------------------------------------------------------------------------
+# Client: JWKS refresh and key rotation
+# ---------------------------------------------------------------------------
+
+
+def test_get_jwks_clears_public_keys_on_successful_refresh():
+    """After a successful JWKS refresh, previously cached keys are discarded."""
+    client = OIDCClient.__new__(OIDCClient)
+    client.issuer = "https://idp.example/realms/r"
+    client.client_id = "cid"
+    client._jwks = {"keys": [{"kid": "old-key", "kty": "RSA", "n": "n", "e": "e"}]}
+    client._jwks_fetched_at = 0.0  # Force refresh
+    client._public_keys = {"old-key": object()}  # Simulate cached key
+
+    # Bypass discovery: directly patch jwks_uri and _fetch_json.
+    with patch.object(client, "jwks_uri", return_value="https://idp.example/certs"), \
+         patch.object(client, "_fetch_json", return_value={"keys": [{"kid": "new-key", "kty": "RSA", "n": "n2", "e": "e2"}]}):
+        result = client.get_jwks()
+
+    assert result is not None
+    assert "old-key" not in client._public_keys
+
+
+def test_get_jwks_preserves_keys_on_refresh_failure():
+    """If JWKS refresh fails, previously cached keys are preserved."""
+    client = OIDCClient.__new__(OIDCClient)
+    client.issuer = "https://idp.example/realms/r"
+    client.client_id = "cid"
+    client._jwks = {"keys": [{"kid": "old-key", "kty": "RSA", "n": "n", "e": "e"}]}
+    client._jwks_fetched_at = 0.0  # Force refresh
+    client._public_keys = {"old-key": object()}  # Simulate cached key
+
+    def failing_fetch_json(url):
+        raise Exception("network down")
+
+    with patch.object(client, "_fetch_json", side_effect=failing_fetch_json):
+        result = client.get_jwks()
+
+    # Should return the stale (but valid) JWKS
+    assert result == client._jwks
+    assert "old-key" in client._public_keys
+
+
+# ---------------------------------------------------------------------------
+# Service: issuer-aware identity mapping
+# ---------------------------------------------------------------------------
+
+
+def test_map_or_reject_issuer_aware_lookup(db):
+    """Issuer-aware lookup: same external_id under different issuers maps
+    to different users when stored as separate ExternalIdentity records.
+
+    Note: the database unique constraint is on (provider, external_id),
+    so different issuers must use different external_id values.
+    """
+    dept = db.scalar(select(Department).limit(1))
+    if dept is None:
+        dept = Department(name="Test")
+        db.add(dept)
+        db.flush()
+
+    user_a = User(
+        employee_id="FED00A",
+        username="user.a",
+        full_name="User A",
+        email="a@example.test",
+        password_hash=hash_password("NotUsedForOIDC!2026"),
+        status="ACTIVE",
+        failed_attempts=0,
+        locked_until=None,
+        department_id=dept.id,
+    )
+    user_b = User(
+        employee_id="FED00B",
+        username="user.b",
+        full_name="User B",
+        email="b@example.test",
+        password_hash=hash_password("NotUsedForOIDC!2026"),
+        status="ACTIVE",
+        failed_attempts=0,
+        locked_until=None,
+        department_id=dept.id,
+    )
+    db.add(user_a)
+    db.add(user_b)
+    db.flush()
+
+    # Grant platform access.
+    resource = db.scalar(select(Resource).where(Resource.name == "IdentityGuard"))
+    if resource is None:
+        resource = Resource(name="IdentityGuard", resource_type="platform")
+        db.add(resource)
+        db.flush()
+    permission = db.scalar(
+        select(Permission).where(
+            Permission.resource_id == resource.id,
+            Permission.action == "user.read",
+        )
+    )
+    if permission is None:
+        permission = Permission(resource_id=resource.id, action="user.read")
+        db.add(permission)
+        db.flush()
+    role = Role(name="Fed Role", description="", is_privileged=False)
+    db.add(role)
+    db.flush()
+    db.add(RolePermission(role_id=role.id, permission_id=permission.id))
+    db.add(UserRole(user_id=user_a.id, role_id=role.id))
+    db.add(UserRole(user_id=user_b.id, role_id=role.id))
+    db.commit()
+    db.refresh(user_a)
+    db.refresh(user_b)
+
+    ext_a = ExternalIdentity(
+        provider="keycloak-oidc",
+        issuer="https://idp-a.example/realms/r",
+        external_id="sub-a-123",
+        local_user_id=user_a.id,
+    )
+    ext_b = ExternalIdentity(
+        provider="keycloak-oidc",
+        issuer="https://idp-b.example/realms/r",
+        external_id="sub-b-123",
+        local_user_id=user_b.id,
+    )
+    db.add(ext_a)
+    db.add(ext_b)
+    db.commit()
+
+    client = OIDCClient.__new__(OIDCClient)
+    client.OIDC_PROVIDER = "keycloak-oidc"
+
+    # Issuer A + sub-a maps to user A
+    info_a = OIDCUserInfo(
+        sub="sub-a-123",
+        issuer="https://idp-a.example/realms/r",
+        email="a@example.test",
+        preferred_username=None,
+    )
+    mapped_a = map_or_reject(db, client, info_a)
+    assert mapped_a.username == "user.a"
+
+    # Issuer B + sub-b maps to user B
+    info_b = OIDCUserInfo(
+        sub="sub-b-123",
+        issuer="https://idp-b.example/realms/r",
+        email="b@example.test",
+        preferred_username=None,
+    )
+    mapped_b = map_or_reject(db, client, info_b)
+    assert mapped_b.username == "user.b"
+
+    # Issuer A + sub-b should NOT map (issuer mismatch for that external_id)
+    info_c = OIDCUserInfo(
+        sub="sub-b-123",
+        issuer="https://idp-a.example/realms/r",
+        email="b@example.test",
+        preferred_username=None,
+    )
+    with pytest.raises(Exception, match="No IdentityGuard account is linked"):
+        map_or_reject(db, client, info_c)
+
+
+# ---------------------------------------------------------------------------
+# Config: client secret validation
+# ---------------------------------------------------------------------------
+
+
+from app.oidc import config as oidc_config
+
+
+def test_has_client_secret_false_when_not_set(monkeypatch):
+    """No secret configured -> has_client_secret() returns False."""
+    monkeypatch.setattr(oidc_config, "OIDC_CLIENT_SECRET", "")
+    assert oidc_config.has_client_secret() is False
+
+
+def test_has_client_secret_true_when_set(monkeypatch):
+    """Secret configured -> has_client_secret() returns True."""
+    monkeypatch.setattr(oidc_config, "OIDC_CLIENT_SECRET", "some-secret")
+    assert oidc_config.has_client_secret() is True
+
+
+def test_validate_configuration_reports_missing_required(monkeypatch):
+    """Missing issuer/client_id/redirect_uri are reported as warnings.
+    Missing client secret is NOT an issue (public clients don't need one)."""
+    monkeypatch.setattr(oidc_config, "OIDC_ENABLED", True)
+    monkeypatch.setattr(oidc_config, "OIDC_ISSUER", "")
+    monkeypatch.setattr(oidc_config, "OIDC_CLIENT_ID", "")
+    monkeypatch.setattr(oidc_config, "OIDC_REDIRECT_URI", "")
+    monkeypatch.setattr(oidc_config, "OIDC_CLIENT_AUTH_METHOD", "none")
+    monkeypatch.setattr(oidc_config, "OIDC_CLIENT_SECRET", "")
+
+    issues = oidc_config.validate_configuration()
+    assert any("ISSUER" in i for i in issues)
+    assert any("CLIENT_ID" in i for i in issues)
+    assert any("REDIRECT_URI" in i for i in issues)
+    assert not any("CLIENT_SECRET" in i for i in issues)
+
+
+def test_validate_configuration_no_issues_when_complete(monkeypatch):
+    """All required fields present -> no issues reported."""
+    monkeypatch.setattr(oidc_config, "OIDC_ENABLED", True)
+    monkeypatch.setattr(oidc_config, "OIDC_ISSUER", "https://idp.example/realms/r")
+    monkeypatch.setattr(oidc_config, "OIDC_CLIENT_ID", "my-client")
+    monkeypatch.setattr(oidc_config, "OIDC_REDIRECT_URI", "https://app.example/cb")
+    monkeypatch.setattr(oidc_config, "OIDC_CLIENT_SECRET", "secret-value")
+
+    issues = oidc_config.validate_configuration()
+    assert issues == []
+
+
+def test_validate_configuration_no_issues_without_secret(monkeypatch):
+    """Public client without secret -> no client-secret warning."""
+    monkeypatch.setattr(oidc_config, "OIDC_ENABLED", True)
+    monkeypatch.setattr(oidc_config, "OIDC_ISSUER", "https://idp.example/realms/r")
+    monkeypatch.setattr(oidc_config, "OIDC_CLIENT_ID", "my-client")
+    monkeypatch.setattr(oidc_config, "OIDC_REDIRECT_URI", "https://app.example/cb")
+    monkeypatch.setattr(oidc_config, "OIDC_CLIENT_AUTH_METHOD", "none")
+    monkeypatch.setattr(oidc_config, "OIDC_CLIENT_SECRET", "")
+
+    issues = oidc_config.validate_configuration()
+    assert not any("CLIENT_SECRET" in i for i in issues)
+
+
+# ---------------------------------------------------------------------------
+# Client: client authentication method
+# ---------------------------------------------------------------------------
+
+
+def test_get_client_auth_method_default(monkeypatch):
+    """Default client auth method is client_secret_basic."""
+    monkeypatch.setattr(oidc_config, "OIDC_CLIENT_AUTH_METHOD", "client_secret_basic")
+    assert oidc_config.get_client_auth_method() == "client_secret_basic"
+
+
+def test_get_client_auth_method_none(monkeypatch):
+    """Client auth method can be none for public clients."""
+    monkeypatch.setattr(oidc_config, "OIDC_CLIENT_AUTH_METHOD", "none")
+    assert oidc_config.get_client_auth_method() == "none"
+
+
+def test_validate_configuration_rejects_unsupported_auth_method(monkeypatch):
+    """Unsupported client auth method is reported as a configuration issue."""
+    monkeypatch.setattr(oidc_config, "OIDC_ENABLED", True)
+    monkeypatch.setattr(oidc_config, "OIDC_ISSUER", "https://idp.example/realms/r")
+    monkeypatch.setattr(oidc_config, "OIDC_CLIENT_ID", "my-client")
+    monkeypatch.setattr(oidc_config, "OIDC_REDIRECT_URI", "https://app.example/cb")
+    monkeypatch.setattr(oidc_config, "OIDC_CLIENT_AUTH_METHOD", "unsupported-method")
+
+    issues = oidc_config.validate_configuration()
+    assert any("AUTH_METHOD" in i for i in issues)
+
+
+def test_validate_configuration_confidential_requires_secret(monkeypatch):
+    """Confidential client without secret is rejected."""
+    monkeypatch.setattr(oidc_config, "OIDC_ENABLED", True)
+    monkeypatch.setattr(oidc_config, "OIDC_ISSUER", "https://idp.example/realms/r")
+    monkeypatch.setattr(oidc_config, "OIDC_CLIENT_ID", "my-client")
+    monkeypatch.setattr(oidc_config, "OIDC_REDIRECT_URI", "https://app.example/cb")
+    monkeypatch.setattr(oidc_config, "OIDC_CLIENT_AUTH_METHOD", "client_secret_basic")
+    monkeypatch.setattr(oidc_config, "OIDC_CLIENT_SECRET", "")
+
+    issues = oidc_config.validate_configuration()
+    assert any("CLIENT_SECRET" in i for i in issues)
+
+
+def test_validate_configuration_public_no_secret_ok(monkeypatch):
+    """Public client without secret is accepted."""
+    monkeypatch.setattr(oidc_config, "OIDC_ENABLED", True)
+    monkeypatch.setattr(oidc_config, "OIDC_ISSUER", "https://idp.example/realms/r")
+    monkeypatch.setattr(oidc_config, "OIDC_CLIENT_ID", "my-client")
+    monkeypatch.setattr(oidc_config, "OIDC_REDIRECT_URI", "https://app.example/cb")
+    monkeypatch.setattr(oidc_config, "OIDC_CLIENT_AUTH_METHOD", "none")
+    monkeypatch.setattr(oidc_config, "OIDC_CLIENT_SECRET", "")
+
+    issues = oidc_config.validate_configuration()
+    assert not any("CLIENT_SECRET" in i for i in issues)
+
+
+def test_oauth2_client_uses_client_secret_basic(monkeypatch):
+    """Confidential client passes client_secret_basic to Authlib."""
+    from app.oidc import client as oidc_client_module
+
+    monkeypatch.setattr(oidc_client_module, "OIDC_CLIENT_AUTH_METHOD", "client_secret_basic")
+    monkeypatch.setattr(oidc_client_module, "OIDC_CLIENT_SECRET", "test-secret-123")
+    monkeypatch.setattr(oidc_client_module, "OIDC_ISSUER", "https://idp.example/realms/r")
+    monkeypatch.setattr(oidc_client_module, "OIDC_CLIENT_ID", "my-client")
+    monkeypatch.setattr(oidc_client_module, "OIDC_REDIRECT_URI", "https://app.example/cb")
+
+    client = oidc_client_module.OIDCClient()
+    assert client.client_auth_method == "client_secret_basic"
+    assert client.client_secret == "test-secret-123"
+
+
+def test_oauth2_client_uses_none_auth_method(monkeypatch):
+    """Public client passes none as auth method to Authlib."""
+    from app.oidc import client as oidc_client_module
+
+    monkeypatch.setattr(oidc_client_module, "OIDC_CLIENT_AUTH_METHOD", "none")
+    monkeypatch.setattr(oidc_client_module, "OIDC_CLIENT_SECRET", "")
+    monkeypatch.setattr(oidc_client_module, "OIDC_ISSUER", "https://idp.example/realms/r")
+    monkeypatch.setattr(oidc_client_module, "OIDC_CLIENT_ID", "my-client")
+    monkeypatch.setattr(oidc_client_module, "OIDC_REDIRECT_URI", "https://app.example/cb")
+
+    client = oidc_client_module.OIDCClient()
+    assert client.client_auth_method == "none"
+    assert client.client_secret == ""
+
+
+def test_exchange_code_passes_token_endpoint_auth_method(monkeypatch):
+    """OAuth2Client receives token_endpoint_auth_method from config."""
+    from app.oidc import client as oidc_client_module
+
+    monkeypatch.setattr(oidc_config, "OIDC_CLIENT_AUTH_METHOD", "client_secret_basic")
+    monkeypatch.setattr(oidc_config, "OIDC_CLIENT_SECRET", "test-secret-123")
+    monkeypatch.setattr(oidc_client_module, "OIDC_ISSUER", "https://idp.example/realms/r")
+    monkeypatch.setattr(oidc_client_module, "OIDC_CLIENT_ID", "my-client")
+    monkeypatch.setattr(oidc_client_module, "OIDC_REDIRECT_URI", "https://app.example/cb")
+
+    captured = {}
+
+    def fake_oauth2_client(**kwargs):
+        captured.update(kwargs)
+
+        class FakeClient:
+            def fetch_token(self, endpoint, code, code_verifier):
+                return {
+                    "id_token": "fake.id.token",
+                    "access_token": "fake.access.token",
+                    "refresh_token": None,
+                    "expires_in": 3600,
+                }
+
+        return FakeClient()
+
+    with patch.object(oidc_client_module, "OAuth2Client", side_effect=fake_oauth2_client), \
+         patch.object(oidc_client_module.OIDCClient, "token_endpoint", return_value="https://idp.example/token"):
+        client = oidc_client_module.OIDCClient()
+        tokens = client.exchange_code("auth-code-123", "code-verifier-456")
+
+    assert captured.get("token_endpoint_auth_method") == "client_secret_basic"
+    assert tokens.id_token == "fake.id.token"
 
 
 # ---------------------------------------------------------------------------

@@ -50,14 +50,20 @@ def _find_local_user_by_external_identity(
     db: Session,
     provider: str,
     external_id: str,
+    issuer: str | None = None,
 ) -> User | None:
-    """Look up a local user by (provider, external_id)."""
-    row = db.scalar(
-        select(ExternalIdentity).where(
-            ExternalIdentity.provider == provider,
-            ExternalIdentity.external_id == external_id,
-        )
+    """Look up a local user by (provider, external_id, issuer).
+
+    Including issuer prevents the same external subject from a different
+    IdP from colliding when the provider name is shared.
+    """
+    query = select(ExternalIdentity).where(
+        ExternalIdentity.provider == provider,
+        ExternalIdentity.external_id == external_id,
     )
+    if issuer is not None:
+        query = query.where(ExternalIdentity.issuer == issuer)
+    row = db.scalar(query)
     if row is None:
         return None
     return db.get(User, row.local_user_id)
@@ -90,7 +96,9 @@ def map_or_reject(
     """
     provider = client.OIDC_PROVIDER if hasattr(client, "OIDC_PROVIDER") else "keycloak-oidc"
 
-    local_user = _find_local_user_by_external_identity(db, provider, user_info.sub)
+    local_user = _find_local_user_by_external_identity(
+        db, provider, user_info.sub, user_info.issuer
+    )
 
     if local_user is None:
         # Candidate email match for review only — do not auto-link.
@@ -158,6 +166,7 @@ def map_or_reject(
         select(ExternalIdentity).where(
             ExternalIdentity.provider == provider,
             ExternalIdentity.external_id == user_info.sub,
+            ExternalIdentity.issuer == user_info.issuer,
         )
     )
     if row is not None:

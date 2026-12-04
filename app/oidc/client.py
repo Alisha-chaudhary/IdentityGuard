@@ -31,6 +31,7 @@ import jwt as pyjwt
 import httpx
 
 from app.oidc.config import (
+    OIDC_CLIENT_AUTH_METHOD,
     OIDC_CLIENT_ID,
     OIDC_CLIENT_SECRET,
     OIDC_ISSUER,
@@ -90,6 +91,7 @@ class OIDCClient:
         self.issuer = OIDC_ISSUER.rstrip("/")
         self.client_id = OIDC_CLIENT_ID
         self.client_secret = OIDC_CLIENT_SECRET
+        self.client_auth_method = OIDC_CLIENT_AUTH_METHOD
         self.redirect_uri = OIDC_REDIRECT_URI
         self.scopes = OIDC_SCOPES.split()
 
@@ -147,13 +149,23 @@ class OIDCClient:
         return uri
 
     def get_jwks(self) -> dict[str, Any]:
-        """Return the JWKS document, refreshing hourly."""
+        """Return the JWKS document, refreshing hourly.
+
+        Previously cached public keys are discarded on a successful refresh
+        so Keycloak key rotation is picked up without a process restart.
+        If the refresh fails, existing keys are preserved.
+        """
         now = time.time()
         if self._jwks is not None and now - self._jwks_fetched_at < 3600:
             return self._jwks
-        data = self._fetch_json(self.jwks_uri())
+        try:
+            data = self._fetch_json(self.jwks_uri())
+        except Exception:
+            # Keep previously cached keys if refresh fails.
+            return self._jwks
         self._jwks = data
         self._jwks_fetched_at = now
+        self._public_keys.clear()
         return data
 
     def _get_public_key(self, kid: str) -> Any:
@@ -215,7 +227,9 @@ class OIDCClient:
             "code_challenge_method": "S256",
             "prompt": "consent",
         }
-        query = "&".join(f"{k}={v}" for k, v in params.items())
+        from urllib.parse import urlencode
+
+        query = urlencode(params)
         endpoint = self.authorization_endpoint()
         authorization_url = f"{endpoint}?{query}"
         return authorization_url, state, nonce, code_verifier, code_challenge
@@ -233,6 +247,7 @@ class OIDCClient:
             client_id=self.client_id,
             client_secret=self.client_secret or None,
             redirect_uri=self.redirect_uri,
+            token_endpoint_auth_method=self.client_auth_method,
         )
         endpoint = self.token_endpoint()
         try:
