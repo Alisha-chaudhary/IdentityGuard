@@ -522,19 +522,24 @@ for _name, _op in (
 
 
 class ExternalIdentity(Base):
-    """Links a directory identity to a local IdentityGuard user.
+    """Links an external identity (LDAP, OIDC, SAML) to a local IdentityGuard user.
 
-    Used by LDAP synchronization to match directory entries to application
-    users without relying on mutable attributes like display name or email.
+    Used by LDAP synchronization and federated SSO (OIDC/SAML) to match
+    external identities to application users without relying on mutable
+    attributes like display name or email.
     """
 
     __tablename__ = "external_identities"
 
     id: Mapped[int] = mapped_column(primary_key=True)
     provider: Mapped[str] = mapped_column(String(50), default="ldap")
+    issuer: Mapped[str | None] = mapped_column(
+        String(255),
+        default=None,
+    )  # OIDC issuer or SAML IdP entity ID; distinguishes federated providers
     external_id: Mapped[str] = mapped_column(
         String(255),
-    )  # Immutable directory identifier (e.g. LDAP entryUUID)
+    )  # Immutable external identifier (e.g. LDAP entryUUID, OIDC sub, SAML NameID)
     local_user_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
     dn: Mapped[str | None] = mapped_column(String(500), default=None)
     username: Mapped[str | None] = mapped_column(String(100), default=None)
